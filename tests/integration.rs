@@ -226,10 +226,26 @@ fn entry_full(
         header_suffix: suffix,
         hosts: hosts.iter().map(|s| s.to_string()).collect(),
         methods: methods.iter().map(|s| s.to_uppercase()).collect(),
+        paths: vec![],
+        deny_paths: vec![],
         port,
         tls,
         tls_pin,
     }
+}
+
+fn entry_paths(
+    name: &str,
+    hosts: &[&str],
+    methods: &[&str],
+    paths: &[&str],
+    deny_paths: &[&str],
+    port: u16,
+) -> Entry {
+    let mut e = entry(name, "SECRET", "Authorization", hosts, methods, port);
+    e.paths = paths.iter().map(|s| s.to_string()).collect();
+    e.deny_paths = deny_paths.iter().map(|s| s.to_string()).collect();
+    e
 }
 
 fn parse_inject(s: &str) -> (String, String, String) {
@@ -560,6 +576,97 @@ async fn deny_disallowed_method() {
     assert!(std::str::from_utf8(&body)
         .unwrap()
         .contains("method not allowlisted"));
+    assert!(captured.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn path_policy_allows_the_read_and_denies_the_write() {
+    let ca = TestCa::generate();
+    let (upstream_addr, captured) = spawn_mock_upstream(ca.server_config_for("localhost")).await;
+    let (proxy, audit) = spawn_doorman(
+        vec![entry_paths(
+            "slack",
+            &["localhost"],
+            &["GET", "POST"],
+            &["/api/conversations.history", "/api/search.messages"],
+            &[],
+            upstream_addr.port(),
+        )],
+        ca.client_config(),
+    )
+    .await;
+
+    let (status, _, _) = request(
+        proxy,
+        Method::POST,
+        "localhost",
+        "/api/conversations.history?channel=C1&limit=200",
+        vec![("X-Doorman-Cred", "slack")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "an allowlisted path must pass");
+
+    for write in ["/api/chat.postMessage", "/api/chat.delete", "/api/reactions.add"] {
+        let (status, _, body) = request(
+            proxy,
+            Method::POST,
+            "localhost",
+            write,
+            vec![("X-Doorman-Cred", "slack")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{write} must be refused");
+        assert!(
+            std::str::from_utf8(&body)
+                .unwrap()
+                .contains("path not allowlisted"),
+            "{write}: {}",
+            std::str::from_utf8(&body).unwrap()
+        );
+    }
+
+    let seen = captured.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "only the read reached upstream: {seen:?}");
+    assert!(seen[0].path.starts_with("/api/conversations.history"));
+    let lines = read_audit_lines(&audit, 4).await;
+    assert!(
+        lines.iter().any(|l| l.get("decision").and_then(|d| d.as_str()) == Some("deny")
+            && l.get("path").and_then(|p| p.as_str()) == Some("/api/chat.postMessage")),
+        "the refusal must be in the audit trail: {lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn path_policy_denies_a_dot_segment_bypass() {
+    let ca = TestCa::generate();
+    let (upstream_addr, captured) = spawn_mock_upstream(ca.server_config_for("localhost")).await;
+    let (proxy, _audit) = spawn_doorman(
+        vec![entry_paths(
+            "slack",
+            &["localhost"],
+            &["GET", "POST"],
+            &["/api/conversations.history"],
+            &[],
+            upstream_addr.port(),
+        )],
+        ca.client_config(),
+    )
+    .await;
+
+    for sneaky in [
+        "/api/conversations.history/../../api/chat.postMessage",
+        "/api/%2e%2e/api/chat.postMessage",
+    ] {
+        let (status, _, _) = request(
+            proxy,
+            Method::POST,
+            "localhost",
+            sneaky,
+            vec![("X-Doorman-Cred", "slack")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{sneaky} must be refused");
+    }
     assert!(captured.lock().unwrap().is_empty());
 }
 

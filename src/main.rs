@@ -421,6 +421,8 @@ struct InspectedEntry<'a> {
     name: &'a str,
     hosts: &'a [String],
     methods: &'a [String],
+    paths: &'a [String],
+    deny_paths: &'a [String],
     port: u16,
     tls: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -429,9 +431,7 @@ struct InspectedEntry<'a> {
     inject: Option<String>,
 }
 
-/// Print only the policy portions of a validated config. This deliberately
-/// builds a separate serialization type with no `secret` field, rather than
-/// serializing `config::Entry` and trying to redact it afterward.
+/// Policy view of one entry, secret-free by construction.
 fn cmd_inspect(args: &[String]) -> Result<(), String> {
     let mut config_path = PathBuf::from(DEFAULT_CONFIG);
     let mut enforce_0400 = true;
@@ -469,6 +469,8 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
             name: &entry.name,
             hosts: &entry.hosts,
             methods: &entry.methods,
+            paths: &entry.paths,
+            deny_paths: &entry.deny_paths,
             port: entry.port,
             tls: entry.tls,
             tls_pinned_sha256: entry.tls_pin.as_ref().map(|pin| proxy::hex(pin.as_slice())),

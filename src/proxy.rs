@@ -301,6 +301,19 @@ async fn serve(
         )
         .await;
     }
+    if !entry.path_allowed(&path_and_query) {
+        return deny(
+            &server,
+            &target_host,
+            method.as_str(),
+            &path_and_query,
+            Some(&cred_name),
+            StatusCode::FORBIDDEN,
+            Some("path not allowlisted for credential"),
+            started,
+        )
+        .await;
+    }
 
     // Rewrite headers (shared by the normal and the WebSocket-upgrade paths):
     // drop the cred-name header (a doorman-internal signal that must not leak

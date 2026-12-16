@@ -45,6 +45,10 @@ pub struct Entry {
     pub hosts: Vec<String>,
     /// Upper-cased method allowlist; empty means "any method".
     pub methods: Vec<String>,
+    /// Path-prefix allowlist on the request path; empty = any. Methods cannot narrow a `POST /api/<method>` API.
+    pub paths: Vec<String>,
+    /// Path-prefix denylist; wins over `paths`.
+    pub deny_paths: Vec<String>,
     /// Upstream TCP port. Defaults to 443.
     pub port: u16,
     /// Whether doorman speaks TLS to the upstream. Default true. Set to
@@ -84,6 +88,84 @@ impl Entry {
         let method = method.to_ascii_uppercase();
         self.methods.contains(&method)
     }
+
+    /// Denies a target it cannot normalize exactly, so `..` cannot route to a path outside the allowlist.
+    pub fn path_allowed(&self, target: &str) -> bool {
+        if self.paths.is_empty() && self.deny_paths.is_empty() {
+            return true;
+        }
+        let path = target.split(['?', '#']).next().unwrap_or(target);
+        let normalized = match normalize_path(path) {
+            Some(n) => n,
+            None => return false,
+        };
+        if normalized != path {
+            return false;
+        }
+        if self
+            .deny_paths
+            .iter()
+            .any(|p| normalized.starts_with(p.as_str()))
+        {
+            return false;
+        }
+        if self.paths.is_empty() {
+            return true;
+        }
+        self.paths
+            .iter()
+            .any(|p| normalized.starts_with(p.as_str()))
+    }
+}
+
+/// RFC 3986 remove_dot_segments after decoding `%2e`; `None` = routed form not knowable here.
+pub fn normalize_path(path: &str) -> Option<String> {
+    if !path.is_ascii() {
+        return None;
+    }
+    let mut decoded = String::with_capacity(path.len());
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(&bytes[i + 1..])
+                .ok()
+                .and_then(|s| s.get(..2))
+                .and_then(|s| u8::from_str_radix(s, 16).ok());
+            let byte = match hex {
+                Some(b) => b,
+                None => return None,
+            };
+            if byte != b'.' {
+                return None;
+            }
+            decoded.push('.');
+            i += 3;
+            continue;
+        }
+        decoded.push(bytes[i] as char);
+        i += 1;
+    }
+    let mut out: Vec<&str> = Vec::new();
+    for seg in decoded.split('/') {
+        match seg {
+            "." => {}
+            ".." => {
+                out.pop();
+            }
+            _ => out.push(seg),
+        }
+    }
+    let mut normalized = out.join("/");
+    if decoded.starts_with('/') && !normalized.starts_with('/') {
+        normalized.insert(0, '/');
+    }
+    if (decoded.ends_with('/') || decoded.ends_with("/.") || decoded.ends_with("/.."))
+        && !normalized.ends_with('/')
+    {
+        normalized.push('/');
+    }
+    Some(normalized)
 }
 
 #[derive(Debug, Deserialize)]
@@ -94,6 +176,10 @@ struct RawEntry {
     hosts: Vec<String>,
     #[serde(default)]
     methods: Option<Vec<String>>,
+    #[serde(default)]
+    paths: Option<Vec<String>>,
+    #[serde(default)]
+    deny_paths: Option<Vec<String>>,
     #[serde(default)]
     port: Option<u16>,
     #[serde(default)]
@@ -240,6 +326,22 @@ fn parse_entry(idx: usize, r: RawEntry) -> Result<Entry, String> {
         .iter()
         .map(|m| m.to_ascii_uppercase())
         .collect();
+    for key in ["paths", "deny_paths"] {
+        for p in match key {
+            "paths" => r.paths.as_deref().unwrap_or_default(),
+            _ => r.deny_paths.as_deref().unwrap_or_default(),
+        } {
+            if p.is_empty() || !p.starts_with('/') || p.contains('?') || p.contains('#') {
+                return Err(format!(
+                    "{} {:?}: {key} entry {:?} must be a non-empty path prefix starting with \
+                     '/' (no query string, no fragment)",
+                    where_(),
+                    r.name,
+                    p
+                ));
+            }
+        }
+    }
     for m in &methods {
         if !is_valid_method(m) {
             return Err(format!(
@@ -298,6 +400,8 @@ fn parse_entry(idx: usize, r: RawEntry) -> Result<Entry, String> {
         secret: r.secret,
         header_name,
         header_prefix,
+        paths: r.paths.unwrap_or_default(),
+        deny_paths: r.deny_paths.unwrap_or_default(),
         header_suffix,
         hosts,
         methods,
@@ -766,5 +870,93 @@ mod tests {
         assert!(message.contains("install-service --user"), "{}", message);
         assert!(message.contains("owner uid 401"), "{}", message);
         assert!(message.contains("daemon uid 501"), "{}", message);
+    }
+
+    const SLACK_READS: &str = "  paths: [/api/auth.test, /api/conversations.history, /api/search.messages]\n";
+
+    #[test]
+    fn no_path_policy_means_any_path() {
+        let p = write_tmp("- name: a\n  secret: x\n  inject: 'Authorization: Bearer {}'\n  hosts: [a.com]\n");
+        let e = load(&p, false).unwrap().entries.remove(0);
+        assert!(e.paths.is_empty() && e.deny_paths.is_empty());
+        assert!(e.path_allowed("/api/chat.postMessage"), "a credential with no path policy keeps behaving as before");
+    }
+
+    #[test]
+    fn path_policy_refuses_the_slack_writes_the_method_list_permits() {
+        // Slack's API is all `POST /api/<method>`, so methods alone cannot refuse a post.
+        let base = "- name: slack\n  secret: xoxp-secret\n  inject: 'Authorization: Bearer {}'\n  hosts: [slack.com]\n  methods: [POST]\n";
+        let p = write_tmp(base);
+        let without = load(&p, false).unwrap().entries.remove(0);
+        assert!(
+            without.method_allowed("POST") && without.path_allowed("/api/chat.postMessage"),
+            "methods alone must permit the write, which is why paths exist"
+        );
+
+        let p = write_tmp(&format!("{base}{SLACK_READS}"));
+        let e = load(&p, false).unwrap().entries.remove(0);
+        assert!(e.path_allowed("/api/conversations.history?channel=C1&limit=200"));
+        for write in [
+            "/api/chat.postMessage",
+            "/api/chat.update",
+            "/api/chat.delete",
+            "/api/reactions.add",
+            "/api/conversations.mark",
+            "/api/canvases.edit",
+            "/api/files.upload",
+        ] {
+            assert!(!e.path_allowed(write), "{write} must be refused");
+        }
+    }
+
+    #[test]
+    fn deny_paths_beats_the_allowlist() {
+        let p = write_tmp(
+            "- name: slack\n  secret: x\n  inject: 'Authorization: Bearer {}'\n  hosts: [slack.com]\n  paths: [/api/]\n  deny_paths: [/api/chat., /api/reactions.]\n",
+        );
+        let e = load(&p, false).unwrap().entries.remove(0);
+        assert!(e.path_allowed("/api/conversations.list"));
+        assert!(!e.path_allowed("/api/chat.postMessage"));
+        assert!(!e.path_allowed("/api/reactions.add"));
+    }
+
+    #[test]
+    fn path_policy_refuses_targets_it_cannot_normalize() {
+        // Slack resolves these to the write before routing, so a prefix compare would pass them.
+        let p = write_tmp(&format!(
+            "- name: slack\n  secret: x\n  inject: 'Authorization: Bearer {{}}'\n  hosts: [slack.com]\n{SLACK_READS}"
+        ));
+        let e = load(&p, false).unwrap().entries.remove(0);
+        for sneaky in [
+            "/api/conversations.history/../../chat.postMessage",
+            "/api/./conversations.history/../search.messages",
+            "/api/%2e%2e/chat.postMessage",
+            "/api/conversations.history%2f..%2fchat.postMessage",
+            "/api/search.messages?query=x#../../chat.postMessage",
+        ] {
+            assert!(!e.path_allowed(sneaky), "{sneaky} must be refused, not forwarded");
+        }
+        assert!(e.path_allowed("/api/search.messages?query=x"));
+    }
+
+    #[test]
+    fn rejects_a_path_prefix_that_is_not_a_path() {
+        for bad in ["api/chat.", "", "/x?y=1", "#frag"] {
+            let p = write_tmp(&format!(
+                "- name: slack\n  secret: x\n  inject: 'Authorization: Bearer {{}}'\n  hosts: [slack.com]\n  paths: [{bad:?}]\n"
+            ));
+            let err = load(&p, false).unwrap_err();
+            assert!(err.contains("slack") && err.contains("paths"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn normalize_path_matches_rfc_3986_examples() {
+        assert_eq!(normalize_path("/a/b/c/./../../g").as_deref(), Some("/a/g"));
+        assert_eq!(normalize_path("/a/b/c/../../../g").as_deref(), Some("/g"));
+        assert_eq!(normalize_path("/mid/content=5/../6").as_deref(), Some("/mid/6"));
+        assert_eq!(normalize_path("/a/b/").as_deref(), Some("/a/b/"));
+        assert_eq!(normalize_path("/a/%2e%2e/b").as_deref(), Some("/b"));
+        assert_eq!(normalize_path("/a/%2fb"), None, "an undecoded escape is not knowable");
     }
 }
