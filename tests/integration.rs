@@ -606,7 +606,11 @@ async fn path_policy_allows_the_read_and_denies_the_write() {
     .await;
     assert_eq!(status, StatusCode::OK, "an allowlisted path must pass");
 
-    for write in ["/api/chat.postMessage", "/api/chat.delete", "/api/reactions.add"] {
+    for write in [
+        "/api/chat.postMessage",
+        "/api/chat.delete",
+        "/api/reactions.add",
+    ] {
         let (status, _, body) = request(
             proxy,
             Method::POST,
@@ -630,8 +634,10 @@ async fn path_policy_allows_the_read_and_denies_the_write() {
     assert!(seen[0].path.starts_with("/api/conversations.history"));
     let lines = read_audit_lines(&audit, 4).await;
     assert!(
-        lines.iter().any(|l| l.get("decision").and_then(|d| d.as_str()) == Some("deny")
-            && l.get("path").and_then(|p| p.as_str()) == Some("/api/chat.postMessage")),
+        lines.iter().any(
+            |l| l.get("decision").and_then(|d| d.as_str()) == Some("deny")
+                && l.get("path").and_then(|p| p.as_str()) == Some("/api/chat.postMessage")
+        ),
         "the refusal must be in the audit trail: {lines:?}"
     );
 }

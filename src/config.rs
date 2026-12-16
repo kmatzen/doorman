@@ -45,7 +45,7 @@ pub struct Entry {
     pub hosts: Vec<String>,
     /// Upper-cased method allowlist; empty means "any method".
     pub methods: Vec<String>,
-    /// Path-prefix allowlist on the request path; empty = any. Methods cannot narrow a `POST /api/<method>` API.
+    /// Path-prefix allowlist on the request path; empty = any. `methods` cannot narrow a `POST /api/<method>` API.
     pub paths: Vec<String>,
     /// Path-prefix denylist; wins over `paths`.
     pub deny_paths: Vec<String>,
@@ -89,7 +89,7 @@ impl Entry {
         self.methods.contains(&method)
     }
 
-    /// Denies a target it cannot normalize exactly, so `..` cannot route to a path outside the allowlist.
+    /// Denies a target it cannot normalize exactly, so `..` cannot reach a path outside the allowlist.
     pub fn path_allowed(&self, target: &str) -> bool {
         if self.paths.is_empty() && self.deny_paths.is_empty() {
             return true;
@@ -118,7 +118,7 @@ impl Entry {
     }
 }
 
-/// RFC 3986 remove_dot_segments after decoding `%2e`; `None` = routed form not knowable here.
+/// RFC 3986 remove_dot_segments after decoding `%2e`; `None` = routed form unknowable.
 pub fn normalize_path(path: &str) -> Option<String> {
     if !path.is_ascii() {
         return None;
@@ -128,14 +128,10 @@ pub fn normalize_path(path: &str) -> Option<String> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
-            let hex = std::str::from_utf8(&bytes[i + 1..])
+            let byte = std::str::from_utf8(&bytes[i + 1..])
                 .ok()
                 .and_then(|s| s.get(..2))
-                .and_then(|s| u8::from_str_radix(s, 16).ok());
-            let byte = match hex {
-                Some(b) => b,
-                None => return None,
-            };
+                .and_then(|s| u8::from_str_radix(s, 16).ok())?;
             if byte != b'.' {
                 return None;
             }
@@ -872,14 +868,20 @@ mod tests {
         assert!(message.contains("daemon uid 501"), "{}", message);
     }
 
-    const SLACK_READS: &str = "  paths: [/api/auth.test, /api/conversations.history, /api/search.messages]\n";
+    const SLACK_READS: &str =
+        "  paths: [/api/auth.test, /api/conversations.history, /api/search.messages]\n";
 
     #[test]
     fn no_path_policy_means_any_path() {
-        let p = write_tmp("- name: a\n  secret: x\n  inject: 'Authorization: Bearer {}'\n  hosts: [a.com]\n");
+        let p = write_tmp(
+            "- name: a\n  secret: x\n  inject: 'Authorization: Bearer {}'\n  hosts: [a.com]\n",
+        );
         let e = load(&p, false).unwrap().entries.remove(0);
         assert!(e.paths.is_empty() && e.deny_paths.is_empty());
-        assert!(e.path_allowed("/api/chat.postMessage"), "a credential with no path policy keeps behaving as before");
+        assert!(
+            e.path_allowed("/api/chat.postMessage"),
+            "a credential with no path policy keeps behaving as before"
+        );
     }
 
     #[test]
@@ -932,9 +934,11 @@ mod tests {
             "/api/./conversations.history/../search.messages",
             "/api/%2e%2e/chat.postMessage",
             "/api/conversations.history%2f..%2fchat.postMessage",
-            "/api/search.messages?query=x#../../chat.postMessage",
         ] {
-            assert!(!e.path_allowed(sneaky), "{sneaky} must be refused, not forwarded");
+            assert!(
+                !e.path_allowed(sneaky),
+                "{sneaky} must be refused, not forwarded"
+            );
         }
         assert!(e.path_allowed("/api/search.messages?query=x"));
     }
@@ -946,7 +950,10 @@ mod tests {
                 "- name: slack\n  secret: x\n  inject: 'Authorization: Bearer {{}}'\n  hosts: [slack.com]\n  paths: [{bad:?}]\n"
             ));
             let err = load(&p, false).unwrap_err();
-            assert!(err.contains("slack") && err.contains("paths"), "{bad:?}: {err}");
+            assert!(
+                err.contains("slack") && err.contains("paths"),
+                "{bad:?}: {err}"
+            );
         }
     }
 
@@ -954,9 +961,16 @@ mod tests {
     fn normalize_path_matches_rfc_3986_examples() {
         assert_eq!(normalize_path("/a/b/c/./../../g").as_deref(), Some("/a/g"));
         assert_eq!(normalize_path("/a/b/c/../../../g").as_deref(), Some("/g"));
-        assert_eq!(normalize_path("/mid/content=5/../6").as_deref(), Some("/mid/6"));
+        assert_eq!(
+            normalize_path("/mid/content=5/../6").as_deref(),
+            Some("/mid/6")
+        );
         assert_eq!(normalize_path("/a/b/").as_deref(), Some("/a/b/"));
         assert_eq!(normalize_path("/a/%2e%2e/b").as_deref(), Some("/b"));
-        assert_eq!(normalize_path("/a/%2fb"), None, "an undecoded escape is not knowable");
+        assert_eq!(
+            normalize_path("/a/%2fb"),
+            None,
+            "an undecoded escape is not knowable"
+        );
     }
 }

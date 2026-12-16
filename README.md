@@ -231,7 +231,7 @@ doormand inspect --config /etc/doorman/doorman.yaml
 doormand inspect --config /etc/doorman/doorman.yaml --json
 ```
 
-The output includes each credential's `name`, `hosts`, `methods`, `port`, `tls`, and certificate pin when configured. An empty `methods` list means any method. The `inject` template is omitted by default; add `--with-inject` when the header name is safe to expose. As with `validate-config`, production configs retain the mode-0400 check, while local development may explicitly pass `--insecure-skip-mode-check`.
+The output includes each credential's `name`, `hosts`, `methods`, `paths`, `deny_paths`, `port`, `tls`, and certificate pin when configured. An empty `methods` list means any method; empty `paths` means any path. The `inject` template is omitted by default; add `--with-inject` when the header name is safe to expose. As with `validate-config`, production configs retain the mode-0400 check, while local development may explicitly pass `--insecure-skip-mode-check`.
 
 ## Use
 
@@ -332,6 +332,22 @@ doorman doesn't parse WebSocket frames — after the handshake it's an opaque re
   inject: "Authorization: Bearer {}"
   hosts: [api.stripe.com]
   methods: [POST, DELETE]
+
+- name: slack_readonly
+  secret: xoxe-1-xxxxxxxxxxxx
+  inject: "Authorization: Bearer {}"
+  hosts: [slack.com]
+  methods: [GET, POST]
+  paths:                                                 # optional; default = any path
+    - /api/auth.test
+    - /api/conversations.history
+    - /api/conversations.info
+    - /api/conversations.list
+    - /api/conversations.replies
+    - /api/search.messages
+    - /api/users.info
+    - /api/chat.getPermalink
+  deny_paths: []                                         # optional; wins over paths
 ```
 
 Fields:
@@ -341,11 +357,28 @@ Fields:
 - **`inject`**: a header template like `Header-Name: prefix {} suffix`. Exactly one `{}` slot.
 - **`hosts`**: upstream-host allowlist. Bare hostnames or IPv4 literals (case-insensitive, exact match), or bare IPv6 literals — no brackets (those are wire syntax, e.g. in a `Host` header, not config), no port. Different textual forms of the same IPv6 address (`::1` vs `0:0:0:0:0:0:0:1`) are normalized to the same canonical form at load time, so either matches at request time.
 - **`methods`**: optional HTTP method allowlist. Omitted = any method.
+- **`paths`**: optional path-prefix allowlist, matched against the request path with the query string dropped. Omitted = any path. This is the knob for an API that puts every verb in one method — Slack's Web API is all `POST /api/<method>`, so `methods: [POST]` there permits every write and `methods: [GET]` forbids every read. `paths` is what makes a Slack credential read-only. A request whose path this build cannot normalize exactly (`..` segments, `%2e`, any other percent-escape) is denied when a path policy is set, never forwarded for the upstream to normalize into a path outside the allowlist.
+- **`deny_paths`**: optional path-prefix denylist, checked before `paths` and winning over it, so a credential can allow a whole API and carve out its writes (`paths: [/api/]`, `deny_paths: [/api/chat., /api/reactions.]`).
 - **`port`**: optional upstream TCP port. Defaults to 443.
 - **`tls`**: optional boolean. Default `true` — doorman speaks TLS to the upstream, validating the chain against `webpki-roots`. Set to `false` for LAN devices that expose only plain HTTP (e.g. Home Assistant on `http://host:8123`). The agent-to-doorman hop is plaintext loopback either way; this only controls upstream transport.
 - **`tls_pinned_sha256`**: optional. 64 hex characters (32 raw bytes) of the SHA-256 of the upstream's leaf cert (DER). When present, doorman pins to exactly that cert and skips webpki chain validation. Use for self-signed LAN devices (UniFi gateway, Hue bridge, Hubitat). Only valid with `tls: true`; pairing it with `tls: false` is rejected at startup. Get the pin with `doormand fingerprint <host[:port]>`.
 
 Two scopes for the same secret = two entries with different names.
+
+### Making a credential unable to speak as its owner
+
+A personal access token for a chat system *is* the person: a message sent with it
+reads as their typing, with no bot label and no audit field naming the agent that
+sent it. `methods` cannot stop that on an API shaped like Slack's, where the read
+and the post are the same method and differ only by path. With `paths` listing the
+read endpoints, `chat.postMessage`, `chat.update`, `chat.delete`, `reactions.add`,
+`conversations.mark` and every other write gets a 403 from the proxy and one
+`decision:"deny"` audit line, from any process on the machine, before the secret is
+injected. That is the shape the operator's `slack` credential carries, so an agent
+can read Slack with their token and cannot post as them.
+
+A policy in the config file is a gate; a rule in a prompt is a reminder. Use the
+gate wherever the credential belongs to a person.
 
 ### LAN-device examples
 
@@ -453,7 +486,7 @@ Drop [`examples/agent-instructions.md`](examples/agent-instructions.md) into the
 
 For agents that speak [MCP](https://modelcontextprotocol.io), `share/mcp/doorman-mcp.mjs` is a dependency-free stdio MCP server with two tools:
 
-- `doorman_credentials` — credential names with their allowed hosts and methods (never secrets)
+- `doorman_credentials` — credential names with their allowed hosts, methods and paths (never secrets)
 - `doorman_request` — issues a request through the proxy with the right headers, so the agent can't get the curl plumbing wrong
 
 Its only policy source is `doormand inspect --json` (doorman >= 0.1.11) — always fresh, no secrets. Since the live config is 0400 and owned by the doorman uid, give the agent's uid passwordless sudo for just that command:

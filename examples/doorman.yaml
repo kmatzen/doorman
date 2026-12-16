@@ -19,6 +19,20 @@
   secret: xoxb-replace-me
   inject: "Authorization: Bearer {}"
   hosts: [slack.com]
+  # The token is the person, and Slack's every verb is POST /api/<method> — paths, not methods, is what refuses a post.
+  paths:
+    - /api/auth.test
+    - /api/conversations.history
+    - /api/conversations.info
+    - /api/conversations.list
+    - /api/conversations.members
+    - /api/conversations.replies
+    - /api/search.messages
+    - /api/users.info
+    - /api/users.list
+    - /api/files.list
+    - /api/files.info
+    - /api/chat.getPermalink
 
 # --- LAN devices ----------------------------------------------------------
 # `tls: false` makes doorman speak plain HTTP to the upstream. Use only for

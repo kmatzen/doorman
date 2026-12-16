@@ -17,8 +17,8 @@
 //       Lets setup flows catch a typo before restarting a live daemon.
 //
 //   doormand inspect [--config PATH] [--json] [--with-inject]
-//       Print the validated, non-sensitive policy. Secrets are never included;
-//       the injection template is opt-in because it reveals the header name.
+//       Print the validated, non-sensitive policy (hosts, methods, paths, port, TLS).
+//       Secrets are never included; --with-inject is opt-in: it reveals the header name.
 //
 //   doormand audit tail [-n COUNT] [--audit PATH]
 //   doormand audit last-error [--audit PATH]

@@ -30,7 +30,9 @@ network as you normally would — doorman is not a network filter.
 - `github` — GitHub API at `api.github.com`. Allowed methods: any.
 - `github_readonly` — GitHub API, GET only. Prefer this for reads.
 - `stripe` — Stripe API at `api.stripe.com`, GET only.
-- `slack` — Slack API at `slack.com`.
+- `slack` — Slack API at `slack.com`, read-only: reads are allowlisted by path and
+  every write (`chat.postMessage`, `chat.update`, `reactions.add`, …) is refused 403
+  by the proxy. Draft the message and hand it to a human to post.
 
 You name a credential by label. Doorman holds the secret and injects the
 auth header. If you target a host the credential is not allowed for,
